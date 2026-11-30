@@ -210,6 +210,8 @@ while True:
                 for _l in json.loads((_d / "meta.json").read_text(encoding="utf-8")).get("log", []):
                     if "se deja la del 27B" in _l:
                         print(f"{now}   REGLA CANTIDAD {j['pdf']}: {_l.strip()}", flush=True)
+                    if "PP-OCRv6 VALIDACION" in _l:  # 2026-11-30: lectura en CPU o imagen demasiado grande
+                        print(f"{now}   AVISO PP-OCRv6 {j['pdf']}: {_l.strip()}", flush=True)
                 for _inv in json.loads((_d / "result.json").read_text(encoding="utf-8")):
                     for _ln in _inv["lineas"]:
                         if _ln.get("line_kind") == "goods" and _ln.get("ocr", {}).get("evidencia", {}).get("cantidad") == "modelo":

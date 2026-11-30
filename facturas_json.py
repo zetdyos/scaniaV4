@@ -599,7 +599,8 @@ VERIF_HEADER = "\n### Verificación de importes"  # sección de diagnóstico que
 _LLM_CACHE = {}  # (servidor, Markdown de la página) -> respuesta; se vacía por documento en build_all
 # Respuestas crudas de los modelos del último documento (build_all las vacía al empezar): la API las guarda en
 # modelos.json de cada trabajo para medir cambios del código y calibrar los modelos sin volver a llamarlos.
-MODEL_RAW = {"27b": {}, "27b_imagen": {}, "vl_pagina": {}, "vl_foto": {}, "ppocr": {}, "manuscrito": {}}
+MODEL_RAW = {"27b": {}, "27b_imagen": {}, "vl_pagina": {}, "vl_foto": {}, "ppocr": {}, "manuscrito": {},
+             "ppocr_avisos": {}, "ppocr_zonas": {}}
 # 27B con su proyector de visión (desde 2026-10-21, --image-max-tokens 2048 en el host): cuando una factura no cuadra con
 # la lectura de texto, se repite con la imagen de cada página delante del texto de GLM (ver build_all).
 IMAGE_MAX_TOKENS = 2048
@@ -1364,7 +1365,7 @@ def photo_quantity(pdf, page_idx, rect, server, timeout):
     # mitad INFERIOR (y relativa >= 0.4). Las cajas de fotos vecinas se solapan: un dígito arriba del todo es el badge de
     # la foto anterior (27600: «6» a y=0.07 y «10» a y=0.82), y uno en medio de la foto es texto del envase («32», «000»).
     try:
-        toks, _, _ = ppocr_tokens(pdf, page_idx)
+        toks = ppocr_zone_tokens(pdf, page_idx, rect)  # en una página leída reducida, la foto se relee a resolución completa
         sc = 72 / PPOCR_DPI
         w, h = max(rect.width, 1e-6), max(rect.height, 1e-6)
         digits = {int(m.group(1)) for x0, y0, x1, y1, t in toks
@@ -1697,6 +1698,13 @@ def build_shipment_invoice(inv_id, res, inv, block, k, n, order_fields, order_to
 PPOCR_SERVER = f"http://{p1.MODELS_HOST}:8089"
 PPOCR_ESPERA = float(os.environ.get("PPOCR_ESPERA", "90"))  # s de reintento si PP-OCRv6 se está reiniciando
 PPOCR_DPI = 200
+# Lado mayor máximo, en píxeles, de la imagen que se manda a PP-OCRv6 (2026-11-30, decisión del usuario). A PPOCR_DPI
+# una página normal da ≤ 2800 px (Legal 14" = 2800) y no cambia. Los recibos de almacén de Florida Express llegan en
+# páginas de 23 × 32,5" (un escaneo de ~1650 × 2340 px dentro de una página A1): a 200 dpi salían 4592 × 6495 px, que
+# no caben en el tope de memoria de GPU de PP-OCRv6 (2560 MiB) → lectura en CPU (~670 % de CPU, 9-10 GB de RAM,
+# minutos por página) y reinicio. Esas páginas se renderizan más pequeñas y las cajas se devuelven en coordenadas de
+# PPOCR_DPI, así nada de lo que las usa (72 / PPOCR_DPI, umbrales en píxeles de saltos.py) cambia.
+PPOCR_MAX_PX = int(os.environ.get("PPOCR_MAX_PX", "2800"))
 # Importe en un renglón de PP-OCR: con «$» admite 3-4 decimales ($9.9776); sin «$», 2 decimales y sufijo de moneda
 # opcional (46.79 US$, «USS» mal leído). Parte entera con o sin separador de miles (1,635.12 / 1635.12). Nunca
 # seguido de otra cifra ni de «.cifra»: un teléfono «972.394.9422» o un código HTS «8421.23.0000» no son importes.
@@ -1705,15 +1713,28 @@ GEO_MONEY_RE = re.compile(r"(?<![\d.,])(?:\$\s?(?:\d{1,3}(?:,\d{3})+|\d+)\.\d{2,
 _PPOCR_CACHE = {}  # (pdf, página) -> renglones; se vacía por documento en build_all
 
 
-def ppocr_tokens(pdf, page_idx, timeout=120):
+def ppocr_tokens(pdf, page_idx, timeout=300):  # 300: con la GPU llena el servidor espera ≤ 40 s y, en último caso, CPU
     """Cajas de PP-OCRv6 de una página a PPOCR_DPI: ([(x0, y0, x1, y1, texto)], ancho, alto) en píxeles."""
     key = (str(pdf), page_idx, "tokens")
     if key not in _PPOCR_CACHE:
         with fitz.open(pdf) as doc:
-            pix = doc[page_idx].get_pixmap(dpi=PPOCR_DPI, alpha=False)
+            page = doc[page_idx]
+            lado = max(page.rect.width, page.rect.height) / 72 * PPOCR_DPI
+            if lado <= PPOCR_MAX_PX:
+                esc = 1.0
+                pix = page.get_pixmap(dpi=PPOCR_DPI, alpha=False)
+            else:  # página enorme: se lee más pequeña y las cajas se escalan de vuelta a PPOCR_DPI
+                esc = PPOCR_MAX_PX / lado
+                z = PPOCR_DPI / 72 * esc
+                pix = page.get_pixmap(matrix=fitz.Matrix(z, z), alpha=False)
         # PP-OCRv6 se reinicia solo cuando su memoria de GPU llega al tope (app.py en .194, 2026-11-03): mientras
         # arranca (~25 s) no acepta conexiones. Se reintenta hasta PPOCR_ESPERA s antes de darlo por caído, para que
         # una factura no vaya a revisión solo por coincidir con ese reinicio.
+        # Validación (2026-11-30): la imagen nunca pasa de PPOCR_MAX_PX y, tras leer, se comprueba en /health que
+        # PP-OCRv6 no tuvo que ir a la CPU; si pasa, queda en ocr.md/el registro del trabajo (lo cuenta vigilar.py).
+        if max(pix.width, pix.height) > PPOCR_MAX_PX + 2:  # +2: redondeo del renderizado
+            MODEL_RAW["ppocr_avisos"][str(page_idx)] = f"imagen {pix.width}x{pix.height} por encima de {PPOCR_MAX_PX} px"
+        cpu_antes = _ppocr_cpu_count()
         fin = time.time() + PPOCR_ESPERA
         while True:
             try:
@@ -1728,10 +1749,60 @@ def ppocr_tokens(pdf, page_idx, timeout=120):
                 time.sleep(5)
         r.raise_for_status()
         j = r.json()
-        _PPOCR_CACHE[key] = ([(b[0], b[1], b[2], b[3], t.strip()) for t, b in zip(j["texts"], j["boxes"]) if t.strip()],
-                             pix.width, pix.height)
-        MODEL_RAW["ppocr"][str(page_idx)] = {"tokens": _PPOCR_CACHE[key][0], "w": pix.width, "h": pix.height}
+        cpu_despues = _ppocr_cpu_count()
+        if cpu_antes is not None and cpu_despues is not None and cpu_despues > cpu_antes:
+            MODEL_RAW["ppocr_avisos"][str(page_idx)] = (f"PP-OCRv6 leyó la página {page_idx + 1} en CPU "
+                                                        f"(imagen {pix.width}x{pix.height})")
+        red = float(j.get("reduccion") or 1)
+        if red > 1:  # el servidor la redujo (GPU sin memoria, o SCANIA mandó algo demasiado grande); cajas ya devueltas
+            MODEL_RAW["ppocr_avisos"][str(page_idx)] = (f"PP-OCRv6 redujo la imagen de la página {page_idx + 1} "
+                                                        f"({pix.width}x{pix.height}, factor {red})")
+        # Escala efectiva de la lectura: < 1 → ppocr_zone_tokens relee las zonas pequeñas a resolución completa.
+        _PPOCR_CACHE[(str(pdf), page_idx, "esc")] = esc / red
+        if esc == 1.0:
+            _PPOCR_CACHE[key] = ([(b[0], b[1], b[2], b[3], t.strip()) for t, b in zip(j["texts"], j["boxes"]) if t.strip()],
+                                 pix.width, pix.height)
+        else:
+            k = 1 / esc
+            _PPOCR_CACHE[key] = ([(b[0] * k, b[1] * k, b[2] * k, b[3] * k, t.strip())
+                                  for t, b in zip(j["texts"], j["boxes"]) if t.strip()],
+                                 round(pix.width * k), round(pix.height * k))
+        MODEL_RAW["ppocr"][str(page_idx)] = {"tokens": _PPOCR_CACHE[key][0], "w": _PPOCR_CACHE[key][1],
+                                             "h": _PPOCR_CACHE[key][2]}
     return _PPOCR_CACHE[key]
+
+
+def _ppocr_cpu_count():
+    """Lecturas que PP-OCRv6 tuvo que hacer en CPU desde que arrancó (/health), o None si no contesta."""
+    try:
+        return requests.get(f"{PPOCR_SERVER}/health", timeout=10).json().get("lecturas_en_cpu")
+    except Exception:  # noqa: BLE001  la validación nunca tumba la lectura
+        return None
+
+
+def ppocr_zone_tokens(pdf, page_idx, rect):
+    """Relectura de una zona pequeña (rect en puntos PDF) a PPOCR_DPI cuando la página entera se leyó reducida
+    (2026-11-30): los dígitos pequeños (el badge de cantidad de la foto, 00036095: el «2» del Rawlings) se pierden al
+    reducir una página enorme, pero un recorte a resolución completa cabe de sobra en la GPU. Cajas en coordenadas de
+    página a PPOCR_DPI, como ppocr_tokens. Si la página no se redujo, devuelve las de la página (sin otra llamada)."""
+    toks, w, h = ppocr_tokens(pdf, page_idx)
+    if _PPOCR_CACHE.get((str(pdf), page_idx, "esc"), 1.0) >= 1.0:
+        return toks
+    key = f"{page_idx}:{rect.x0:.1f},{rect.y0:.1f},{rect.x1:.1f},{rect.y1:.1f}"
+    if key not in MODEL_RAW["ppocr_zonas"]:
+        with fitz.open(pdf) as doc:
+            clip = fitz.Rect(rect) & doc[page_idx].rect
+            lado = max(clip.width, clip.height) / 72 * PPOCR_DPI
+            esc = min(1.0, PPOCR_MAX_PX / max(lado, 1))
+            z = PPOCR_DPI / 72 * esc
+            pix = doc[page_idx].get_pixmap(matrix=fitz.Matrix(z, z), clip=clip, alpha=False)
+        r = requests.post(f"{PPOCR_SERVER}/ocr", data=pix.tobytes("png"), timeout=300)
+        r.raise_for_status()
+        j = r.json()
+        k, ox, oy = 1 / esc, clip.x0 / 72 * PPOCR_DPI, clip.y0 / 72 * PPOCR_DPI
+        MODEL_RAW["ppocr_zonas"][key] = [(b[0] * k + ox, b[1] * k + oy, b[2] * k + ox, b[3] * k + oy, t.strip())
+                                         for t, b in zip(j["texts"], j["boxes"]) if t.strip()]
+    return [tuple(t) for t in MODEL_RAW["ppocr_zonas"][key]]
 
 
 def ppocr_text(pdf, pages, log=None):
@@ -1761,7 +1832,7 @@ def pp_table_rows(pdf, pages):
     return out
 
 
-def ppocr_rows(pdf, page_idx, timeout=120):
+def ppocr_rows(pdf, page_idx, timeout=300):
     """Renglones de una página según PP-OCRv6: [{c (centro y), toks [(x0, x1, texto)], text, money, span, alpha_x}]."""
     key = (str(pdf), page_idx)
     if key not in _PPOCR_CACHE:
@@ -2721,6 +2792,8 @@ def build_all(res, use_llm=True, llm_server=QWEN27_SERVER, vl_server=VL_SERVER, 
         doc.pop("_unit_candidates", None)
         doc.pop("_ambiguo", None)
     mark_file_duplicates(out, res.get("markdown", ""), Path(res["pdf"]).name)
+    for pg, aviso in sorted(MODEL_RAW["ppocr_avisos"].items()):
+        log(f"  PP-OCRv6 VALIDACION: {aviso}")
     return out
 
 
