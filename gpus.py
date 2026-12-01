@@ -11,6 +11,13 @@ Fuente: el exportador de SCANIA-HW en :9100 del host (solo lee nvidia-smi): `DCG
 `llm_modelo_vram_mib{modelo}` por modelo; mismos umbrales que herramientas/chequeo_arranque.py. Solo cuenta la
 EVIDENCIA de GPU (tarjeta que falta, modelo que contesta sin memoria gráfica, host entero inalcanzable): un modelo que
 se reinicia con su GPU presente (PP-OCRv6 se repara solo) no detiene nada, como antes.
+
+Modelos arrancando (2026-12-01, decisión del usuario; 00037278 del 2026-11-30): al volver .194 a las 18:19 el exportador
+ya veía las dos GPU mientras los modelos aún cargaban (/health 503), `listos()` los dejaba fuera de la comprobación y
+daba vía libre: el trabajo retenido desde las 15:11 se repitió contra GLM sin cargar y acabó en INTERNAL. Ahora, con el
+exportador arriba, un modelo que no contesta /health 200 también retiene la cola («modelos arrancando»), pero como mucho
+ESPERA_ARRANQUE_S seguidos por modelo: un modelo que se queda caído sin evidencia de GPU vuelve al comportamiento de antes
+(el trabajo sale INTERNAL y WTCP reintenta), así nunca se bloquea la cola para siempre.
 """
 import time
 
@@ -29,7 +36,11 @@ MIN_VRAM = {"text": 1000, "glm-194": 1000, "qwen-vl": 200, "ppocr": 300}
 # Las dos tarjetas: si una se cae, nvidia-smi renumera la otra como 0, así que el índice no dice cuál falta.
 GPUS = 2
 ESPERA_S = 30
+# Tiempo máximo (s) que un modelo sin /health 200 retiene la cola con el exportador arriba. Arranque medido el
+# 2026-11-30: 2-3 min tras el /health del host (27B y GLM los últimos); PP-OCRv6 se reinicia en ~13 s.
+ESPERA_ARRANQUE_S = 600
 _cache = {"t": 0.0, "v": None}
+_sin_respuesta_desde = {}  # nombre -> primera vez que se vio sin /health 200 (se borra al responder)
 
 
 def _metricas(cache_s=10.0):
@@ -75,6 +86,12 @@ def listos(nombres=ANALISIS, cache_s=10.0):
     try:
         m = _metricas(cache_s)
         caidos = [n for n in nombres if not _responde(MODELOS[n][1])]
+        ahora = time.time()
+        for n in nombres:
+            if n in caidos:
+                _sin_respuesta_desde.setdefault(n, ahora)
+            else:
+                _sin_respuesta_desde.pop(n, None)
         if m is None:
             if caidos:  # exportador y modelos sin respuesta: el host está caído o reiniciándose
                 return False, "host de modelos sin respuesta (" + ", ".join(caidos) + ")"
@@ -85,6 +102,9 @@ def listos(nombres=ANALISIS, cache_s=10.0):
         cpu = [x for x in nombres if x not in caidos and vram.get(MODELOS[x][0], 0.0) < MIN_VRAM[MODELOS[x][0]]]
         if cpu:
             return False, "sin memoria gráfica (en CPU): " + ", ".join(cpu)
+        arrancando = [x for x in caidos if ahora - _sin_respuesta_desde.get(x, ahora) < ESPERA_ARRANQUE_S]
+        if arrancando:  # GPU presentes y el modelo aún no contesta: cargando tras un reinicio (como mucho ESPERA_ARRANQUE_S)
+            return False, "modelos arrancando (sin /health 200): " + ", ".join(arrancando)
         return True, ""
     except Exception:  # noqa: BLE001  un fallo de esta comprobación nunca detiene la cola
         return True, ""

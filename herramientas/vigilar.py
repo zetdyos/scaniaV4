@@ -300,6 +300,8 @@ while True:
         g_ok, g_motivo = gpus.listos(cache_s=0.0)
         if g_ok != globals().get("gpu_ok", True):
             print(f"{now} " + ("GPU: los modelos vuelven a estar en sus GPU; la API retoma la cola" if g_ok else
+                               f"AVISO: {g_motivo}; la API retiene la cola hasta que respondan (máx. "
+                               f"{gpus.ESPERA_ARRANQUE_S // 60} min)" if g_motivo.startswith("modelos arrancando") else
                                f"ALERTA GPU: {g_motivo}; la API retiene la cola (y repite el trabajo cortado) y .194 se "
                                "reinicia solo con freno"), flush=True)
         globals().update(gpu_ok=g_ok, gpu_t=time.time())
